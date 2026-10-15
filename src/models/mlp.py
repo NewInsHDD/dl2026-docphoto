@@ -25,7 +25,22 @@ import torch.nn as nn
 class MLP(nn.Module):
     def __init__(self, in_dim: int, hidden: list[int], dropout: float = 0.3, prior: float = 0.5):
         super().__init__()
-        raise NotImplementedError("TASK 2: build the layers")
+        # Dropout closes every hidden block, the last one included: the model has
+        # far more weights than photographs, and the widest layer is the first.
+        layers, width = [], in_dim
+        for h in hidden:
+            layers += [nn.Linear(width, h), nn.ReLU(), nn.Dropout(dropout)]
+            width = h
+        self.body = nn.Sequential(*layers)
+
+        # The head is a logit squashed by a sigmoid, so the output lies in [0, 1]
+        # without clipping away gradients. It starts at the training mean: bias =
+        # logit(prior), weights zero, so the untrained net predicts the constant
+        # baseline instead of spending its first epochs walking towards it.
+        self.head = nn.Linear(width, 1)
+        p = min(max(prior, 1e-4), 1 - 1e-4)
+        nn.init.zeros_(self.head.weight)
+        nn.init.constant_(self.head.bias, float(torch.logit(torch.tensor(p))))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("TASK 2: one number in [0, 1] per row, shape (batch,)")
+        return torch.sigmoid(self.head(self.body(x))).squeeze(-1)
