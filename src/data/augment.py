@@ -46,7 +46,16 @@ def augment_safe(x: torch.Tensor, generator: torch.Generator, max_shift: int = 8
       Not `torch.roll`: it would wrap the right edge of the page round to the
       left and invent a sharp edge that is not in the photograph.
     """
-    raise NotImplementedError("TASK 4: flip and shift")
+    mask = (torch.rand(len(x), generator=generator) < 0.5).to(x.device)
+    shifts = torch.randint(-max_shift, max_shift + 1, (len(x), 2), generator=generator)
+    mirrored = torch.where(mask.view(-1, 1, 1, 1), x.flip(-1), x)
+    padded = F.pad(mirrored, (max_shift, max_shift, max_shift, max_shift), value=fill)
+    height, width = x.shape[-2:]
+    out = torch.empty_like(x)
+    for i, (dy, dx) in enumerate(shifts.tolist()):
+        top, left = max_shift - dy, max_shift - dx
+        out[i] = padded[i, :, top:top + height, left:left + width]
+    return out
 
 
 def augment_jitter(x: torch.Tensor, generator: torch.Generator, fill: float = 0.0) -> torch.Tensor:
