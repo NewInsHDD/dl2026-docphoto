@@ -103,6 +103,79 @@ docker compose run --rm dev python -m src.predict `
     --out submissions/lab3_mlp_check20.csv
 ```
 
+## Lab 3 homework 3 — one additional handcrafted feature
+
+The original baseline's worst errors were inspected on the 2048 px originals.
+Some readable, mostly blank table pages were scored much too low, while
+blurred table text was scored too high. Whole-frame sharpness is diluted by
+empty paper and can be inflated by background edges and table rules; the
+minimum-sharpness tile can also land on an empty part of the page.
+
+The new feature, `text_stroke_sharpness`, measures sharpness around short dark
+strokes at the same 768 px resolution as the original seven features:
+
+1. A 15 x 15 black-hat filter measures dark detail relative to its local
+   background. Pixels with contrast of at least 16 grey levels are candidates.
+2. Horizontal and vertical morphological openings of length 31 remove long
+   table rules and page borders from those candidates.
+3. The feature is the mean squared Laplacian on the remaining pixels, or zero
+   if none remain. Blank margins do not dilute this average. This uses image
+   operations only, without OCR or metadata.
+
+The eight-feature version is opt-in:
+`handcrafted.feature_table(df, include_extra=True)`. Existing calls retain
+the original seven features, so the lab notebook baselines remain reproducible.
+
+Both models used the same 1461 training photographs, seed 42 and the unchanged
+`HistGradientBoostingRegressor` settings. The split seed was 3, holding out
+strict unit 4; RMSE used the same 380 scoreable validation photographs.
+
+`src/baseline_experiment.py` explicitly fits and scores two variants:
+`seven_features` selects the original `handcrafted.FEATURES` columns, while
+`with_text_strokes` selects those seven plus the added column. Each calls
+`fit_baseline` from `src/models/baseline.py`, predicts the validation rows and
+calls `evaluate.rmse` on rows with `eval_ok = 1`. The original baseline is
+retrained in this comparison, using the same implementation and settings as
+the lab notebook; its score is computed from predictions. The shared comparison
+config declares `model.type: gradient_boosting` and `split.strategy: by_group`,
+and the runner rejects unsupported values.
+
+| validation rows | original seven features | seven + text-stroke sharpness |
+|---|---:|---:|
+| All | 0.1732 | **0.1556** |
+| Table | 0.2055 | 0.1832 |
+| Receipt | 0.1125 | 0.1045 |
+
+The overall difference is **-0.0177 RMSE** (about 10.2% lower). A paired
+bootstrap with 2000 resamples of the 10 validation pages gives a 95% interval
+of **[-0.0348, -0.0003]** for the RMSE difference; the added feature wins in
+97.7% of those resamples. This is an exploratory development-set result:
+the feature was motivated by errors on this same validation set. The bootstrap
+measures variation across pages and does not account for feature-design choices.
+
+Reproduce the comparison:
+
+```powershell
+docker compose run --rm -e WANDB_MODE=online dev python -m src.baseline_experiment --config configs/lab3_baseline_text_strokes.yaml
+```
+
+Each variant creates a separate W&B run in the group
+`lab3_baseline_text_strokes`, with its actual feature names, estimator
+parameters, validation RMSE, per-family RMSE and model artifact. The extended
+run also records the RMSE difference and paired bootstrap results.
+
+Recorded runs: [original seven features](https://wandb.ai/zuazc7-budapesti-m-szaki-s-gazdas-gtudom-nyi-egyetem/dl2026-docphoto/runs/bg1h49q9)
+and [with text-stroke sharpness](https://wandb.ai/zuazc7-budapesti-m-szaki-s-gazdas-gtudom-nyi-egyetem/dl2026-docphoto/runs/u0mo89vi).
+Both uploads were verified, including their model artifacts.
+
+The command saves `results.json`, `rmse_by_family.csv`, `worst_errors.csv`,
+`validation_predictions.csv` and `features.csv` under
+`data/work/lab3_baseline_text_strokes/`. The model files are
+`models/lab3_baseline_text_strokes_seven_features.joblib` and
+`models/lab3_baseline_text_strokes_with_text_strokes.joblib`. Each stores the
+estimator, ordered feature names, config and split indices. Generated files
+stay out of git.
+
 ## Before the lab
 
 Do these at home. In class they cost the hour.

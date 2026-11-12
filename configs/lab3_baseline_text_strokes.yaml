@@ -1,0 +1,27 @@
+name: lab3_baseline_text_strokes
+seed: 42
+
+data:
+  labels: data/raw/train.csv
+  images: data/raw/train
+  feature_size: 768
+
+split:
+  strategy: by_group
+  group_column: group_strict
+  val_fraction: 0.2
+  seed: 3
+
+model:
+  type: gradient_boosting
+
+features:
+  extra: text_stroke_sharpness
+
+evaluation:
+  bootstrap_samples: 2000
+  bootstrap_seed: 0
+
+wandb:
+  project: dl2026-docphoto
+  tags: [lab3, homework, baseline, feature-ablation]

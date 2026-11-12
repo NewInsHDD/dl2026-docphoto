@@ -76,6 +76,27 @@ def tile_dark_max(gray: np.ndarray, threshold: int = 64) -> float:
     return float(max((t < threshold).mean() for t in _tiles(gray)))
 
 
+def text_stroke_sharpness(gray: np.ndarray) -> float:
+    """Mean squared Laplacian on short dark strokes, excluding long ruled lines.
+
+    A 15 px black-hat filter finds ink relative to its local background, so
+    blank margins and broad shadows contribute no pixels. A contrast of at
+    least 16 grey levels selects candidate strokes. Horizontal and vertical
+    openings of length 31 remove long table lines and page borders. Averaging
+    only over the remaining ink pixels avoids diluting readable small text
+    with empty paper. No recognised text or metadata is used.
+    """
+    ink = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, np.ones((15, 15), dtype=np.uint8))
+    strokes = (ink >= 16).astype(np.uint8)
+    horizontal = cv2.morphologyEx(strokes, cv2.MORPH_OPEN, np.ones((1, 31), dtype=np.uint8))
+    vertical = cv2.morphologyEx(strokes, cv2.MORPH_OPEN, np.ones((31, 1), dtype=np.uint8))
+    mask = (strokes != 0) & (horizontal == 0) & (vertical == 0)
+    if not mask.any():
+        return 0.0
+    lap = cv2.Laplacian(gray, cv2.CV_64F)
+    return float(np.mean(lap[mask] ** 2))
+
+
 FEATURES = {
     "lap_var": laplacian_variance,
     "dark_frac": dark_fraction,
@@ -86,22 +107,26 @@ FEATURES = {
     "tile_dark_max": tile_dark_max,
 }
 
+EXTRA_FEATURES = {"text_stroke_sharpness": text_stroke_sharpness}
 
-def extract(image_id: str, size: int = FEATURE_SIZE) -> dict:
+
+def extract(image_id: str, size: int = FEATURE_SIZE, *, include_extra: bool = False) -> dict:
     gray = cv2.imread(str(cache_dir(size) / f"{image_id}.jpg"), cv2.IMREAD_GRAYSCALE)
     if gray is None:
         raise FileNotFoundError(f"{image_id} not in the {size} px cache")
-    return {name: fn(gray) for name, fn in FEATURES.items()}
+    features = FEATURES | EXTRA_FEATURES if include_extra else FEATURES
+    return {name: fn(gray) for name, fn in features.items()}
 
 
-def feature_table(df: pd.DataFrame, size: int = FEATURE_SIZE, workers: int = 4) -> pd.DataFrame:
+def feature_table(df: pd.DataFrame, size: int = FEATURE_SIZE, workers: int = 4,
+                  *, include_extra: bool = False) -> pd.DataFrame:
     """One row of features per row of `df`, same index."""
     with ThreadPoolExecutor(workers) as ex:
-        rows = list(ex.map(lambda i: extract(i, size), df["image_id"]))
+        rows = list(ex.map(lambda i: extract(i, size, include_extra=include_extra), df["image_id"]))
     return pd.DataFrame(rows, index=df.index)
 
 
-def features_of_image(path: str, size: int = FEATURE_SIZE) -> dict:
+def features_of_image(path: str, size: int = FEATURE_SIZE, *, include_extra: bool = False) -> dict:
     """The same features for an arbitrary image file, for prediction on photographs not in the cache.
 
     Resizes so the long side is `size`, exactly as the cache does, so a number
@@ -113,4 +138,5 @@ def features_of_image(path: str, size: int = FEATURE_SIZE) -> dict:
     h, w = img.shape
     f = size / max(h, w)
     gray = cv2.resize(img, (round(w * f), round(h * f)), interpolation=cv2.INTER_AREA)
-    return {name: fn(gray) for name, fn in FEATURES.items()}
+    features = FEATURES | EXTRA_FEATURES if include_extra else FEATURES
+    return {name: fn(gray) for name, fn in features.items()}
