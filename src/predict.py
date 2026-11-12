@@ -42,6 +42,7 @@ information across the test set. See section 2 of the project description.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -49,9 +50,28 @@ import pandas as pd
 import torch
 import yaml
 
+from src import losses
+from src.data import inputs
 from src.data.dataset import pixels_of_image
 from src.data.inputs import as_cached
+from src.models.build import build_model
 from src.models.mlp import MLP
+
+
+@dataclass
+class Predictor:
+    model: torch.nn.Module
+    checkpoint: dict
+    loss: losses.Loss | None = None
+
+    @torch.inference_mode()
+    def __call__(self, pixels: np.ndarray | torch.Tensor) -> float:
+        if self.loss is None:
+            x = torch.from_numpy(
+                (pixels - self.checkpoint["scaler_mean"]) / self.checkpoint["scaler_scale"]
+            ).unsqueeze(0)
+            return float(self.model(x)[0])
+        return float(self.loss.predict(self.model(pixels).float())[0])
 
 
 def load_model(checkpoint: Path, cfg: dict):
@@ -62,42 +82,53 @@ def load_model(checkpoint: Path, cfg: dict):
     """
     saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
     saved_cfg = saved["config"]
-    if saved_cfg["model"]["type"] != "mlp":
-        raise ValueError("this prediction command currently supports Lab 3 MLP checkpoints only")
+    kind = saved_cfg["model"]["type"]
+    if kind not in ("mlp", "small_cnn", "resnet_small"):
+        raise ValueError(f"unsupported model type {kind!r}")
     if (cfg["model"] != saved_cfg["model"]
-            or cfg["data"]["pixel_size"] != saved_cfg["data"]["pixel_size"]):
-        raise ValueError("the model config and pixel_size must match the checkpoint")
-    if saved["in_dim"] != saved_cfg["data"]["pixel_size"] ** 2:
-        raise ValueError("checkpoint input dimension does not match its pixel_size")
-    mean, scale = float(saved["scaler_mean"]), float(saved["scaler_scale"])
-    if not np.isfinite(mean) or not np.isfinite(scale) or scale <= 0:
-        raise ValueError("checkpoint standardisation must have a finite mean and positive scale")
-    model = MLP(saved["in_dim"], list(saved_cfg["model"]["hidden"]), saved_cfg["model"]["dropout"])
+            or cfg["data"]["pixel_size"] != saved_cfg["data"]["pixel_size"]
+            or cfg["data"].get("kind", "grey") != saved_cfg["data"].get("kind", "grey")):
+        raise ValueError("the model config, input kind and pixel_size must match the checkpoint")
+    loss = None
+    if kind == "mlp":
+        if saved["in_dim"] != saved_cfg["data"]["pixel_size"] ** 2:
+            raise ValueError("checkpoint input dimension does not match its pixel_size")
+        scaler = {"mean": saved["scaler_mean"], "scale": saved["scaler_scale"]}
+        model = MLP(saved["in_dim"], list(saved_cfg["model"]["hidden"]), saved_cfg["model"]["dropout"])
+    else:
+        size = saved_cfg["data"]["pixel_size"]
+        if tuple(saved["in_shape"]) != (1, size, size):
+            raise ValueError("checkpoint input shape does not match its grey pixel_size")
+        scaler = saved["scaler"]
+        loss = losses.from_state(saved["loss_state"])
+        model = build_model(saved_cfg, tuple(saved["in_shape"]), loss)
+    if scaler is not None:
+        mean, scale = float(scaler["mean"]), float(scaler["scale"])
+        if not np.isfinite(mean) or not np.isfinite(scale) or scale <= 0:
+            raise ValueError("checkpoint standardisation must have a finite mean and positive scale")
     model.load_state_dict(saved["state_dict"])
     model.eval()
     model.requires_grad_(False)
-
-    @torch.inference_mode()
-    def infer(pixels: np.ndarray) -> float:
-        x = torch.from_numpy((pixels - mean) / scale).unsqueeze(0)
-        return float(model(x)[0])
-
-    return infer
+    return Predictor(model, saved, loss)
 
 
-def preprocess(image_path: Path, cfg: dict):
+def preprocess(image_path: Path, cfg: dict, checkpoint: dict | None = None):
     """Read one image and turn it into model input.
 
     This must match training exactly. A resize or a normalisation that differs
     between training and prediction is the single most common reason a good
     validation score turns into a bad leaderboard score.
     """
-    return pixels_of_image(as_cached(image_path), cfg["data"]["pixel_size"])
+    if cfg["model"]["type"] == "mlp":
+        return pixels_of_image(as_cached(image_path), cfg["data"]["pixel_size"])
+    if checkpoint is None:
+        raise ValueError("CNN preprocessing requires the loaded checkpoint")
+    return inputs.preprocess_one(image_path, cfg, checkpoint)
 
 
 def predict_one(model, image_path: Path, cfg: dict) -> float:
     """One image in, one number out."""
-    value = float(model(preprocess(image_path, cfg)))
+    value = float(model(preprocess(image_path, cfg, getattr(model, "checkpoint", None))))
     if not np.isfinite(value):
         raise ValueError(f"non-finite prediction for {image_path}")
     return float(np.clip(value, 0.0, 1.0))

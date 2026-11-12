@@ -176,6 +176,60 @@ The command saves `results.json`, `rmse_by_family.csv`, `worst_errors.csv`,
 estimator, ordered feature names, config and split indices. Generated files
 stay out of git.
 
+## Lab 4 homework 1 — CNN checkpoint prediction
+
+The prediction command now supports the lab-4 CNN checkpoint as well as the
+lab-3 MLP. The CSV contract and image-by-image prediction loop are shared;
+checkpoint reconstruction and input preparation depend on the model:
+
+| | Lab 3 MLP | Lab 4 CNN |
+|---|---|---|
+| Input | Flattened grey pixels | Batch of one `(1, 1, H, W)` image |
+| Standardisation | `scaler_mean`, `scaler_scale` | `scaler["mean"]`, `scaler["scale"]` |
+| Model reconstruction | `MLP` with saved `in_dim` | `build_model` with saved `in_shape` and loss |
+| Output | Model already returns a probability | Model returns a logit; `loss.predict` converts it once |
+
+For CNNs, `src/predict.py` restores the loss with `losses.from_state`, rebuilds
+the architecture from the checkpoint config, loads weights and uses
+`inputs.preprocess_one` before inference in evaluation mode without gradients.
+The supplied config must match the checkpoint's model, pixel size and input
+kind. Prediction uses the input photograph and checkpoint only and makes no
+network calls.
+
+The supplied `inputs.preprocess_one` needed one correction: CNN training
+stores images as uint8, which rounds the 0.5 padding to 128/255 when converted
+back to floats. Prediction now reproduces that byte round-trip before applying
+the saved standardisation. The MLP keeps its original float-pixel preprocessing.
+
+Dry run on all **380 validation photographs** from strict unit 4, using the
+existing epoch-8 `models/lab4_cnn_768.pt`, produced RMSE **0.1741**, matching the
+notebook to four decimals. The CPU CSV score is 0.1740576832; the checkpoint's
+saved CUDA score is 0.1740609348. The small numerical difference does not
+change the reported four-decimal score.
+
+On CPU, all 380 image-by-image predictions match `train_cnn.predict` on the
+cached training inputs within **1.2e-7**. The verification report, including
+the checkpoint SHA-256, is `data/work/lab4_cnn_prediction_check.json`. The
+[W&B verification run](https://wandb.ai/zuazc7-budapesti-m-szaki-s-gazdas-gtudom-nyi-egyetem/dl2026-docphoto/runs/a1akdxi0)
+records the metrics and the existing epoch-8 checkpoint as model artifact
+`lab4_cnn_768_prediction_check:v0`. This logging was done after the local
+prediction check, separately from the network-free prediction command.
+
+Run the homework command:
+
+```powershell
+docker compose run --rm dev python -m src.predict `
+    --config configs/lab4_cnn_768.yaml `
+    --checkpoint models/lab4_cnn_768.pt `
+    --test-dir data/raw/train `
+    --sample data/work/val_sample.csv `
+    --out submissions/val_dryrun.csv
+```
+
+`data/work/val_sample.csv` is the validation sample written by the lab-4
+notebook's final analysis cell. The output preserves its IDs and order and
+contains finite scores in [0, 1].
+
 ## Before the lab
 
 Do these at home. In class they cost the hour.
