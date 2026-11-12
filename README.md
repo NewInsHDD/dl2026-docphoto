@@ -67,6 +67,42 @@ The function returns that final score as
 of the fitting, stopping and outer validation rows. Configs without early
 stopping retain the lab notebook's per-epoch `val_rmse` history and snapshots.
 
+## Lab 3 homework 2 — MLP prediction command
+
+`src/predict.py` rebuilds the MLP from its checkpoint and applies the saved
+standardisation in evaluation mode, without gradients. The supplied model
+configuration and pixel size must match the checkpoint. For each original
+photograph, preprocessing recreates the 768 px JPEG cache in memory before
+reducing it to the MLP's input size. This matches training without needing
+cached training photographs or their labels at prediction time.
+
+Checked on 20 training photographs selected with random seed 42, against
+`src.train.predict` on the cached training pixel table. The preprocessed pixels
+match exactly. The maximum absolute prediction differences were **1.2e-7**
+for `models/lab3_mlp.pt` and **6.0e-8** for
+`models/lab3_mlp_early_stopping.pt`, within float32 batching precision.
+
+The dry-run output is `submissions/lab3_mlp_check20.csv`, with exactly the
+sample's 20 IDs in the same order, columns `image_id,usability`, and finite
+scores in [0, 1]. The sample and generated predictions stay out of git.
+
+Create the same sample of training IDs with placeholder scores:
+
+```powershell
+docker compose run --rm dev python -c "import pandas as pd; pd.read_csv('data/raw/train.csv').sample(20, random_state=42)[['image_id']].assign(usability=0.0).to_csv('data/work/lab3_mlp_sample20.csv', index=False)"
+```
+
+Then generate the predictions:
+
+```powershell
+docker compose run --rm dev python -m src.predict `
+    --config configs/lab3_mlp_early_stopping.yaml `
+    --checkpoint models/lab3_mlp_early_stopping.pt `
+    --test-dir data/raw/train `
+    --sample data/work/lab3_mlp_sample20.csv `
+    --out submissions/lab3_mlp_check20.csv
+```
+
 ## Before the lab
 
 Do these at home. In class they cost the hour.
