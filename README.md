@@ -12,6 +12,61 @@ By the end of the lab this folder is your project repository, public on
 GitHub, with the lab solved and committed. The project description has the
 rules; the rest of this README has the infrastructure.
 
+## Lab 3 homework 1 — honest early stopping
+
+`train_mlp` supports early stopping through `train.early_stopping`. The original
+`configs/lab3_mlp.yaml` still runs all 60 epochs, as in the lab. The homework
+uses [configs/lab3_mlp_early_stopping.yaml](configs/lab3_mlp_early_stopping.yaml):
+the same 64 px MLP, model seed 42, and outer split seed 3, with an additional
+grouped stopping split inside the training data.
+
+The three subsets have separate jobs: fitting rows update the weights,
+stopping rows choose which epoch's weights to keep, and outer validation rows
+measure the selected model once. Choosing the epoch with the lowest outer
+validation error would use that set to make a training decision and could
+make its reported score optimistic. The inner stopping split leaves the
+outer set independent of that decision.
+
+| run | fitting photographs | validation RMSE |
+|---|---:|---:|
+| Lab 3 MLP, epoch 60 (saved notebook result) | 1461 | 0.2587 |
+| Honest early stopping, selected epoch 2 | 898 | **0.2308** |
+
+Measured on 12 November 2026, using CUDA. The outer validation set remains
+strict unit **4**, with **380 photographs**. Of the original 1461 training
+photographs, the inner split reserves strict units **5 and 8** (**563 photos**)
+for stopping and fits on units **1, 3 and 6** (**898 photos**). Whole groups are
+held out until at least 20% of the training rows are reserved; the resulting
+fraction can therefore exceed 20%. Its seed is 3, independent of the model seed.
+
+The standardiser and the model's initial prior use only the fitting rows.
+Stopping RMSE excludes `eval_ok = 0`, as does final validation. With patience
+10, minimum improvement 0 and a maximum of 60 epochs, the best stopping RMSE
+was **0.2081 at epoch 2**. Training stopped at epoch 12, restored a copy of the
+epoch-2 weights, and only then predicted and scored the outer validation set.
+The saved checkpoint is `models/lab3_mlp_early_stopping.pt`; the original
+`models/lab3_mlp.pt` is retained.
+
+The homework score is better than the original last epoch, but still worse
+than the seven-feature baseline (0.1732). This comparison also changes the
+number of fitting examples, so it does not isolate the effect of stopping alone.
+The outer score was not used to tune the stopping split or patience.
+
+To reproduce the homework run with W&B logging:
+
+```bash
+docker compose run --rm -e WANDB_MODE=online dev python -m src.train --config configs/lab3_mlp_early_stopping.yaml
+```
+
+The metrics, config and selected checkpoint are uploaded in the
+[W&B run](https://wandb.ai/zuazc7-budapesti-m-szaki-s-gazdas-gtudom-nyi-egyetem/dl2026-docphoto/runs/wdd7u4h7).
+The checkpoint is model artifact `lab3_mlp_early_stopping:v0`. Per-epoch
+history contains `stop_rmse`; `final_val_rmse` is logged only after selection.
+The function returns that final score as
+`result["val_rmse"]`, together with `best_epoch`, `epochs_ran` and the indices
+of the fitting, stopping and outer validation rows. Configs without early
+stopping retain the lab notebook's per-epoch `val_rmse` history and snapshots.
+
 ## Before the lab
 
 Do these at home. In class they cost the hour.
@@ -57,6 +112,12 @@ The ZIP may be saved under another name; use whatever your browser saved.
 docker compose run --rm dev python -m src.data.dataset      # must report 1841 images; a few minutes
 docker compose run --rm dev pytest                          # the two split tests fail: they are TASK 1
 ```
+
+The dataset command prepares the 768 px JPEG cache and the 64 px pixel table
+under `data/work/`. Existing cached images are skipped and a matching pixel
+table is reused. Run it for initial setup or to rebuild missing caches; it
+does not need to run before every experiment. Keep `src/data/dataset.py`:
+training and the notebooks import its data-loading and preprocessing functions.
 
 If the first command reports a number other than 1841, or cannot find
 `train.csv`, the files are one folder too deep or too shallow:

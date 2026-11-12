@@ -117,13 +117,42 @@ def train_mlp(cfg: dict, X: np.ndarray, df: pd.DataFrame, train_idx: np.ndarray,
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     set_seed(cfg["seed"])
     tr = cfg["train"]
+    early = tr.get("early_stopping")
+    if tr["epochs"] < 1:
+        raise ValueError("epochs must be positive")
+    train_idx = np.asarray(train_idx, dtype=int)
+    val_idx = np.asarray(val_idx, dtype=int)
+    fit_idx, monitor_idx = train_idx, val_idx
+    stop_idx = np.array([], dtype=int)
+    if early is not None:
+        if early["patience"] < 1 or early.get("min_delta", 0.0) < 0:
+            raise ValueError("early-stopping patience must be positive and min_delta non-negative")
+        if not 0 < early["val_fraction"] < 1:
+            raise ValueError("early-stopping val_fraction must lie between 0 and 1")
+        group_column = cfg["split"]["group_column"]
+        if set(df.iloc[train_idx][group_column]) & set(df.iloc[val_idx][group_column]):
+            raise ValueError("training and outer validation must hold disjoint groups")
+        fit_pos, stop_pos = build_splits(df.iloc[train_idx], group_column,
+                                         early["val_fraction"], early["seed"])
+        fit_idx, stop_idx = train_idx[fit_pos], train_idx[stop_pos]
+        if not len(fit_idx) or not len(stop_idx):
+            raise ValueError("early stopping needs separate non-empty fitting and stopping groups")
+        monitor_idx = stop_idx
+    y_all = df[config.TARGET].to_numpy()
+    scoreable = df["eval_ok"].to_numpy() == 1
+    monitor_ok = scoreable[monitor_idx]
+    if not monitor_ok.any():
+        raise ValueError("the monitoring split has no scoreable photographs")
 
-    scaler = Standardiser().fit(X[train_idx])
-    X_tr = to_tensor(scaler.transform(X[train_idx]), device)
-    X_va = to_tensor(scaler.transform(X[val_idx]), device)
-    y_tr = to_tensor(df[config.TARGET].to_numpy()[train_idx], device)
-    y_va = df[config.TARGET].to_numpy()[val_idx]
-    ok = df["eval_ok"].to_numpy()[val_idx] == 1
+    scaler = Standardiser().fit(X[fit_idx])
+    X_tr = to_tensor(scaler.transform(X[fit_idx]), device)
+    X_monitor = to_tensor(scaler.transform(X[monitor_idx]), device)
+    y_tr = to_tensor(y_all[fit_idx], device)
+    y_monitor = y_all[monitor_idx]
+    ok = scoreable[val_idx]
+    train_ok = scoreable[fit_idx] if early is not None else np.ones(len(fit_idx), dtype=bool)
+    if not ok.any() or not train_ok.any():
+        raise ValueError("fitting and validation splits must have scoreable photographs")
 
     model = MLP(in_dim=X.shape[1], hidden=list(cfg["model"]["hidden"]), dropout=cfg["model"]["dropout"],
                 prior=float(y_tr.mean())).to(device)
@@ -133,32 +162,70 @@ def train_mlp(cfg: dict, X: np.ndarray, df: pd.DataFrame, train_idx: np.ndarray,
 
     tracking.init_run(cfg, tags=tags)
     history, snapshots = [], {}
-    log(f"{cfg['name']}: {len(train_idx)} train / {len(val_idx)} val rows, {X.shape[1]} inputs, "
+    metric_name = "val_rmse" if early is None else "stop_rmse"
+    best_score, best_epoch, best_state, waiting = float("inf"), None, None, 0
+    log(f"{cfg['name']}: {len(fit_idx)} train / {len(stop_idx)} stopping / {len(val_idx)} val rows, {X.shape[1]} inputs, "
         f"{sum(p.numel() for p in model.parameters()):,} parameters, {device}")
+    if early is not None:
+        log(f"fitting groups {sorted(df.iloc[fit_idx][group_column].unique())}, "
+            f"stopping groups {sorted(df.iloc[stop_idx][group_column].unique())}, "
+            f"untouched validation groups {sorted(df.iloc[val_idx][group_column].unique())}")
     for epoch in range(1, tr["epochs"] + 1):
         t0 = time.time()
         loss = train_epoch(model, optimizer, loss_fn, X_tr, y_tr, tr["batch_size"], generator)
-        val = validate(model, X_va, y_va, ok)
-        train_eval = rmse(y_tr.cpu().numpy(), predict(model, X_tr))   # dropout off, as in validation
-        row = {"epoch": epoch, "train_loss": loss, "train_rmse": train_eval, "val_rmse": val,
+        val = validate(model, X_monitor, y_monitor, monitor_ok)
+        train_eval = rmse(y_tr.cpu().numpy()[train_ok], predict(model, X_tr)[train_ok])   # dropout off, as in validation
+        row = {"epoch": epoch, "train_loss": loss, "train_rmse": train_eval, metric_name: val,
                "seconds": time.time() - t0}
         history.append(row)
-        tracking.log_metrics({"train_loss": loss, "train_rmse": train_eval, "val_rmse": val}, step=epoch)
+        tracking.log_metrics({"train_loss": loss, "train_rmse": train_eval, metric_name: val}, step=epoch)
         if epoch in (1, tr["epochs"]) or epoch % tr.get("log_every", 10) == 0:
-            log(f"epoch {epoch:3d}  train loss {loss:.4f}  train RMSE {train_eval:.4f}  val RMSE {val:.4f}")
-        if epoch in (1, tr["epochs"]):
-            snapshots[epoch] = predict(model, X_va)
+            log(f"epoch {epoch:3d}  train loss {loss:.4f}  train RMSE {train_eval:.4f}  {metric_name} {val:.4f}")
+        if early is None:
+            if epoch in (1, tr["epochs"]):
+                snapshots[epoch] = predict(model, X_monitor)
+        else:
+            if not np.isfinite(val):
+                tracking.finish()
+                raise ValueError("early-stopping RMSE is not finite")
+            if val < best_score - early.get("min_delta", 0.0):
+                best_score, best_epoch, waiting = val, epoch, 0
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            else:
+                waiting += 1
+            if waiting >= early["patience"]:
+                log(f"early stopping after epoch {epoch}; restoring epoch {best_epoch}")
+                break
+
+    selected_epoch = epoch if early is None else best_epoch
+    if early is None:
+        val_pred, final_val = snapshots[epoch], history[-1]["val_rmse"]
+    else:
+        model.load_state_dict(best_state)
+        X_va = to_tensor(scaler.transform(X[val_idx]), device)
+        val_pred = predict(model, X_va)
+        final_val = rmse(y_all[val_idx][ok], val_pred[ok])
+        snapshots[selected_epoch] = val_pred
+        log(f"selected epoch {selected_epoch}, stopping RMSE {best_score:.4f}; "
+            f"untouched validation RMSE {final_val:.4f}")
 
     ckpt = config.ROOT / "models" / f"{cfg['name']}.pt"
     ckpt.parent.mkdir(exist_ok=True)
     torch.save({"state_dict": model.state_dict(), "config": cfg, "in_dim": X.shape[1],
-                "scaler_mean": scaler.mean, "scaler_scale": scaler.scale}, ckpt)
-    tracking.log_checkpoint(ckpt, cfg["name"], {"val_rmse": history[-1]["val_rmse"]})
-    tracking.log_metrics({"final_val_rmse": history[-1]["val_rmse"]})
+                "scaler_mean": scaler.mean, "scaler_scale": scaler.scale,
+                "epoch": selected_epoch, "epochs_ran": epoch, "val_rmse": final_val,
+                "train_index": fit_idx, "stop_index": stop_idx, "val_index": val_idx}, ckpt)
+    tracking.log_checkpoint(ckpt, cfg["name"], {"val_rmse": final_val, "epoch": selected_epoch})
+    summary = {"final_val_rmse": final_val, "selected_epoch": selected_epoch, "epochs_ran": epoch}
+    if early is not None:
+        summary["best_stop_rmse"] = best_score
+    tracking.log_metrics(summary)
     url = tracking.run_url()
     tracking.finish()
-    return {"history": pd.DataFrame(history), "val_pred": snapshots[tr["epochs"]], "snapshots": snapshots,
-            "model": model, "checkpoint": ckpt, "url": url, "val_index": val_idx, "ok": ok}
+    return {"history": pd.DataFrame(history), "val_pred": val_pred, "snapshots": snapshots,
+            "model": model, "checkpoint": ckpt, "url": url, "val_index": val_idx, "ok": ok,
+            "val_rmse": final_val, "best_epoch": selected_epoch, "epochs_ran": epoch,
+            "train_index": fit_idx, "stop_index": stop_idx}
 
 
 def main() -> None:
@@ -171,7 +238,7 @@ def main() -> None:
     X = pixel_table(df, cfg["data"]["pixel_size"])
     train_idx, val_idx = build_splits(df, cfg["split"]["group_column"], cfg["split"]["val_fraction"], cfg["split"]["seed"])
     result = train_mlp(cfg, X, df, train_idx, val_idx)
-    print(f"final val RMSE {result['history']['val_rmse'].iloc[-1]:.4f}  checkpoint {result['checkpoint']}  "
+    print(f"final val RMSE {result['val_rmse']:.4f}  checkpoint {result['checkpoint']}  "
           f"run {result['url']}")
 
 
