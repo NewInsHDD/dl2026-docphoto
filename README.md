@@ -230,6 +230,75 @@ docker compose run --rm dev python -m src.predict `
 notebook's final analysis cell. The output preserves its IDs and order and
 contains finite scores in [0, 1].
 
+## Lab 4 homework 2 — longer training with safe augmentation
+
+Trained fresh 12- and 16-epoch models at 768 px with safe augmentation, using
+the same model, seed 42, split seed 3 and learning settings as the existing
+8-epoch safe-augmentation checkpoint. The configs are
+[lab4_cnn_768_safe_12.yaml](configs/lab4_cnn_768_safe_12.yaml) and
+[lab4_cnn_768_safe_16.yaml](configs/lab4_cnn_768_safe_16.yaml). Both select the
+fixed **last epoch** and upload that checkpoint to W&B.
+
+The reference is `models/lab4_cnn_768_safe.pt`, reused without retraining. It
+uses safe augmentation, unlike the unaugmented 8-epoch model in homework 1.
+All three scores use the same 380 photographs of strict unit 4; all fitting
+uses the other 1461 rows. Training evaluation below excludes `eval_ok = 0`
+and uses unaugmented inputs in evaluation mode.
+
+| duration | clean training RMSE | validation RMSE |
+|---|---:|---:|
+| 8 epochs, existing safe reference | 0.1821 | 0.1804 |
+| 12 epochs | 0.1758 | 0.1693 |
+| 16 epochs | 0.1670 | **0.1674** |
+
+**Overfitting:** there is no convincing sustained divergence by epoch 16.
+The 12-epoch run reaches its lowest validation RMSE of 0.1671 at epoch 9,
+then fluctuates and ends at 0.1693. The 16-epoch run reaches 0.1666 at epoch
+14, then ends only 0.0008 higher at 0.1674 while training RMSE continues to
+fall overall. These are weak late reversals or a plateau, not a reliable
+onset of substantial overfitting. The minima are diagnostic observations;
+the reported models remain the preassigned epochs 12 and 16.
+
+The saved curves plot the trainer's online RMSE on augmented minibatches
+against unaugmented validation RMSE, so their levels are not directly
+comparable. The clean training values in the table above are separate final
+evaluation passes. Each run starts from the same seeded initialization, but
+the warmup/cosine schedule stretches with its total duration; the 12- and
+16-epoch runs are not continuations or shared prefixes of the 8-epoch run.
+
+Paired page bootstrap: 2000 resamples, seed 0, over the same 10 validation
+pages. Differences are longer minus shorter, so negative favours the longer
+run.
+
+| comparison | RMSE difference | 95% page-bootstrap interval | longer wins in resamples |
+|---|---:|---|---:|
+| 12 minus 8 | -0.0111 | [-0.0222, -0.0011] | 98.9% |
+| 16 minus 8 | -0.0130 | [-0.0254, -0.0010] | 98.2% |
+| 16 minus 12 | -0.0018 | [-0.0135, +0.0081] | 62.8% |
+
+Both longer runs improve on the 8-epoch safe reference on this split. The
+16-versus-12 interval includes zero, so this experiment does not establish
+that the extra four epochs improve generalisation. The intervals describe
+page sampling for this split and seed, not variability across training seeds.
+
+W&B runs: [12 epochs](https://wandb.ai/zuazc7-budapesti-m-szaki-s-gazdas-gtudom-nyi-egyetem/dl2026-docphoto/runs/ad1rj4xx),
+[16 epochs](https://wandb.ai/zuazc7-budapesti-m-szaki-s-gazdas-gtudom-nyi-egyetem/dl2026-docphoto/runs/1o4e7k1l),
+and [comparison, curves and bootstrap tables](https://wandb.ai/zuazc7-budapesti-m-szaki-s-gazdas-gtudom-nyi-egyetem/dl2026-docphoto/runs/eptnl3wc).
+All are in group `lab4_homework_2`. Both training histories and model artifacts
+were verified online; the comparison run also stores the reference checkpoint.
+
+Reproduce the complete experiment:
+
+```powershell
+docker compose run --rm -e WANDB_MODE=online dev python -m src.duration_experiment
+```
+
+The runner checks that the learning settings match the reference, trains both
+durations, and saves histories, scores, paired bootstrap results, validation
+predictions and `learning_curves.png` under
+`data/work/lab4_duration_comparison/`. The new checkpoints are
+`models/lab4_cnn_768_safe_12.pt` and `models/lab4_cnn_768_safe_16.pt`.
+
 ## Before the lab
 
 Do these at home. In class they cost the hour.
